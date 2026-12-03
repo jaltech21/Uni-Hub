@@ -1,7 +1,5 @@
 /**
- * ScheduleScreen — live wired to ScheduleService.
- * Lists the user's schedules (enrolled or owned) and lets them add a
- * personal event via the add-event modal (POST /schedules).
+ * ScheduleScreen — tutors create course class sessions; students view only.
  */
 
 import React, { useCallback, useEffect, useState } from "react";
@@ -12,14 +10,17 @@ import {
   Modal,
   Pressable,
   RefreshControl,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from "react-native";
+import SelectField from "@components/SelectField";
 import scheduleService from "@services/schedules";
+import tutorCoursesService from "@services/tutorCourses";
 import { useAuth } from "@context/AuthContext";
-import { Schedule } from "@app/types";
+import { Schedule, ScheduleReminder, TutorCourse } from "@app/types";
 
 const palette = {
   ink: "#172033",
@@ -30,22 +31,10 @@ const palette = {
   lavender: "#eef0ff",
   green: "#0e9f6e",
   greenSoft: "#e8f8f1",
-  orange: "#d97706",
-  orangeSoft: "#fff5e6",
   accent: "#f04438",
   accentSoft: "#fee4e2",
   border: "#e7eaf2",
 };
-
-const DAYS = [
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-  "Sunday",
-];
 
 const dayShorthand: Record<string, string> = {
   Sunday: "Sun",
@@ -57,8 +46,109 @@ const dayShorthand: Record<string, string> = {
   Saturday: "Sat",
 };
 
-function ScheduleCard({ item }: { item: Schedule }) {
+const reminderOptions = [
+  { value: "15", label: "15 minutes before" },
+  { value: "30", label: "30 minutes before" },
+  { value: "60", label: "1 hour before" },
+  { value: "1440", label: "1 day before" },
+];
+
+function reminderLabel(minutes?: number | null): string {
+  if (minutes === 60) return "1 hour before";
+  if (minutes === 1440) return "1 day before";
+  if (minutes) return `${minutes} min before`;
+  return "Set reminder";
+}
+
+function toDateInputValue(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function tomorrow(): string {
+  const date = new Date();
+  date.setDate(date.getDate() + 1);
+  return toDateInputValue(date);
+}
+
+function isValidDateInput(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(year, month - 1, day);
+  return (
+    parsed.getFullYear() === year &&
+    parsed.getMonth() === month - 1 &&
+    parsed.getDate() === day
+  );
+}
+
+function isTodayOrFuture(value: string): boolean {
+  const [year, month, day] = value.trim().split("-").map(Number);
+  const chosen = new Date(year, month - 1, day);
+  chosen.setHours(0, 0, 0, 0);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return chosen >= today;
+}
+
+function formatDateLabel(value?: string): string | null {
+  if (!value) return null;
+  const [year, month, day] = value.split("-").map(Number);
+  if (!year || !month || !day) return value;
+  return new Date(year, month - 1, day).toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+interface ReminderCardProps {
+  item: Schedule;
+  isStudent: boolean;
+  onOpenReminder: (schedule: Schedule) => void;
+}
+
+function ReminderControl({ item, isStudent, onOpenReminder }: ReminderCardProps) {
+  if (!isStudent) return null;
+  const reminder = item.reminder;
+  const enabled = item.reminders_enabled !== false;
+  return (
+    <Pressable
+      style={[
+        styles.reminderBtn,
+        reminder && styles.reminderBtnActive,
+        !enabled && styles.reminderBtnDisabled,
+      ]}
+      onPress={() => enabled && onOpenReminder(item)}
+      disabled={!enabled}
+      accessibilityState={{ disabled: !enabled }}
+      accessibilityLabel={enabled ? "Set class reminder" : "Reminders unavailable"}
+    >
+      <Text
+        style={[
+          styles.reminderBtnText,
+          reminder && styles.reminderBtnTextActive,
+          !enabled && styles.reminderBtnTextDisabled,
+        ]}
+      >
+        {!enabled
+          ? "Reminders unavailable"
+          : reminder
+            ? `Reminder: ${reminderLabel(reminder.minutes_before)}`
+            : "Set reminder"}
+      </Text>
+    </Pressable>
+  );
+}
+
+function ScheduleCard({ item, isStudent, onOpenReminder }: ReminderCardProps) {
   const dayLabel = dayShorthand[item.day_name ?? ""] ?? item.day_name ?? item.day_of_week;
+  const dateLabel = formatDateLabel(item.class_date);
   return (
     <View style={styles.card}>
       <View style={styles.cardLeft}>
@@ -70,9 +160,9 @@ function ScheduleCard({ item }: { item: Schedule }) {
 
       <View style={styles.cardBody}>
         <Text style={styles.cardTitle}>{item.title}</Text>
-        {item.course_name ? (
-          <Text style={styles.cardSub}>{item.course_name}</Text>
-        ) : null}
+        <Text style={styles.cardSub}>
+          {[item.course_name, dateLabel].filter(Boolean).join(" · ")}
+        </Text>
         <View style={styles.cardMeta}>
           <Text style={styles.metaText}>
             {item.start_time?.slice(0, 5)} – {item.end_time?.slice(0, 5)}
@@ -84,20 +174,14 @@ function ScheduleCard({ item }: { item: Schedule }) {
             </>
           ) : null}
         </View>
+        <ReminderControl item={item} isStudent={isStudent} onOpenReminder={onOpenReminder} />
       </View>
     </View>
   );
 }
 
-function BrowseCard({
-  item,
-  busy,
-  onEnroll,
-}: {
-  item: Schedule;
-  busy: boolean;
-  onEnroll: () => void;
-}) {
+function BrowseCard({ item, isStudent, onOpenReminder }: ReminderCardProps) {
+  const dateLabel = formatDateLabel(item.class_date);
   return (
     <View style={styles.browseCard}>
       <View style={styles.browseCardBody}>
@@ -106,39 +190,35 @@ function BrowseCard({
           <Text style={styles.browseCardSub}>{item.course_name}</Text>
         ) : null}
         <Text style={styles.browseCardMeta}>
-          {item.day_name ?? ""} · {item.start_time?.slice(0, 5)} –{" "}
-          {item.end_time?.slice(0, 5)}
+          {[dateLabel, item.start_time?.slice(0, 5), item.end_time?.slice(0, 5)]
+            .filter(Boolean)
+            .join(" · ")}
           {item.instructor_name ? ` · ${item.instructor_name}` : ""}
         </Text>
+        {item.location ? (
+          <Text style={styles.browseCardMeta}>{item.location}</Text>
+        ) : null}
+        <ReminderControl item={item} isStudent={isStudent} onOpenReminder={onOpenReminder} />
       </View>
-      <Pressable
-        style={[styles.enrollBtn, busy && styles.modalDisabled]}
-        onPress={onEnroll}
-        disabled={busy}
-      >
-        {busy ? (
-          <ActivityIndicator size="small" color="#fff" />
-        ) : (
-          <Text style={styles.enrollBtnText}>Enroll</Text>
-        )}
-      </Pressable>
     </View>
   );
 }
 
 export default function ScheduleScreen() {
-  const { isStudent } = useAuth();
+  const { isStudent, isTeacher } = useAuth();
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Add-event modal state
+  const [courses, setCourses] = useState<TutorCourse[]>([]);
+  const [coursesLoading, setCoursesLoading] = useState(false);
+
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState({
     title: "",
-    course: "",
-    day: "Monday",
+    courseId: "",
+    classDate: tomorrow(),
     start: "09:00",
     end: "10:00",
     room: "",
@@ -146,11 +226,13 @@ export default function ScheduleScreen() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Browse / enroll state (student only)
   const [browseOpen, setBrowseOpen] = useState(false);
   const [browseList, setBrowseList] = useState<Schedule[]>([]);
   const [browseLoading, setBrowseLoading] = useState(false);
-  const [enrollingId, setEnrollingId] = useState<number | null>(null);
+
+  const [reminderTarget, setReminderTarget] = useState<Schedule | null>(null);
+  const [reminderMinutes, setReminderMinutes] = useState("30");
+  const [reminderSaving, setReminderSaving] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -169,6 +251,26 @@ export default function ScheduleScreen() {
     load();
   }, [load]);
 
+  const loadCourses = useCallback(async () => {
+    if (!isTeacher) return;
+    setCoursesLoading(true);
+    try {
+      const data = await tutorCoursesService.index();
+      setCourses(data ?? []);
+    } catch (e: any) {
+      Alert.alert("Could not load courses", e.message ?? "Please try again.");
+    } finally {
+      setCoursesLoading(false);
+    }
+  }, [isTeacher]);
+
+  const courseOptions = courses.map((course) => ({
+    value: String(course.id),
+    label: course.full_code
+      ? `${course.full_code} · ${course.name}`
+      : course.name,
+  }));
+
   const openBrowse = useCallback(async () => {
     setBrowseOpen(true);
     setBrowseLoading(true);
@@ -177,33 +279,11 @@ export default function ScheduleScreen() {
       const data = await scheduleService.browse();
       setBrowseList(data);
     } catch (e: any) {
-      Alert.alert("Could not load courses", e.message ?? "Please try again.");
+      Alert.alert("Could not load schedules", e.message ?? "Please try again.");
     } finally {
       setBrowseLoading(false);
     }
   }, []);
-
-  const handleEnroll = useCallback(
-    async (scheduleId: number) => {
-      setEnrollingId(scheduleId);
-      try {
-        await scheduleService.enroll(scheduleId);
-        setBrowseList((prev) => prev.filter((s) => s.id !== scheduleId));
-        Alert.alert("Enrolled", "You are now enrolled in this course.");
-        await load();
-      } catch (e: any) {
-        const message =
-          e?.apiError?.code === "ALREADY_ENROLLED"
-            ? "You are already enrolled in this course."
-            : e.message ?? "Could not enroll. Please try again.";
-        Alert.alert("Enrollment failed", message);
-      } finally {
-        setEnrollingId(null);
-      }
-    },
-    [load]
-  );
-
 
   const onRefresh = () => {
     setRefreshing(true);
@@ -213,48 +293,114 @@ export default function ScheduleScreen() {
   const openModal = () => {
     setForm({
       title: "",
-      course: "",
-      day: "Monday",
+      courseId: courses[0] ? String(courses[0].id) : "",
+      classDate: tomorrow(),
       start: "09:00",
       end: "10:00",
       room: "",
     });
     setFormError(null);
     setModalOpen(true);
+    void loadCourses();
   };
 
   const isValidTime = (value: string) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(value.trim());
 
   const handleSave = async () => {
     const title = form.title.trim();
+    const courseId = Number(form.courseId);
+    const classDate = form.classDate.trim();
     const start = form.start.trim();
     const end = form.end.trim();
+    const room = form.room.trim();
+
+    if (!courseId) {
+      setFormError("Choose one of your approved courses.");
+      return;
+    }
     if (!title) {
-      setFormError("Give the event a title.");
+      setFormError("Give the class a title.");
+      return;
+    }
+    if (!isValidDateInput(classDate) || !isTodayOrFuture(classDate)) {
+      setFormError("Choose a valid date today or later (YYYY-MM-DD).");
       return;
     }
     if (!isValidTime(start) || !isValidTime(end)) {
       setFormError("Use 24-hour times like 09:00 and 10:30.");
       return;
     }
+    if (start >= end) {
+      setFormError("The end time must be after the start time.");
+      return;
+    }
+    if (!room) {
+      setFormError("Add a room or place for the class.");
+      return;
+    }
+
     setSaving(true);
     setFormError(null);
     try {
-      const saved = await scheduleService.create({
+      await scheduleService.create({
         title,
-        course: form.course.trim() || "Personal",
-        day_of_week: form.day,
+        course_id: courseId,
+        class_date: classDate,
         start_time: start,
         end_time: end,
-        room: form.room.trim() || "Study room",
-        recurring: true,
+        room,
       });
       setModalOpen(false);
-      setSchedules((prev) => [saved, ...prev]);
+      await load();
+      Alert.alert("Class scheduled", "Enrolled students have been notified.");
     } catch (e: any) {
-      setFormError(e.message ?? "Could not add the event. Please try again.");
+      setFormError(e.message ?? "Could not schedule the class. Please try again.");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const openReminder = (schedule: Schedule) => {
+    if (schedule.reminders_enabled === false) return;
+    setReminderTarget(schedule);
+    setReminderMinutes(String(schedule.reminder?.minutes_before ?? 30));
+  };
+
+  const applyReminder = (scheduleId: number, reminder: ScheduleReminder | null) => {
+    const update = (item: Schedule) =>
+      item.id === scheduleId ? { ...item, reminder } : item;
+    setSchedules((current) => current.map(update));
+    setBrowseList((current) => current.map(update));
+  };
+
+  const saveReminder = async () => {
+    if (!reminderTarget) return;
+    setReminderSaving(true);
+    try {
+      const minutesBefore = Number(reminderMinutes);
+      const reminder = await scheduleService.setReminder(reminderTarget.id, minutesBefore);
+      applyReminder(reminderTarget.id, reminder);
+      setReminderTarget(null);
+      Alert.alert("Reminder set", `You'll be notified ${reminderLabel(minutesBefore).toLowerCase()}.`);
+    } catch (e: any) {
+      Alert.alert("Could not set reminder", e.message ?? "Please try again.");
+    } finally {
+      setReminderSaving(false);
+    }
+  };
+
+  const removeReminder = async () => {
+    if (!reminderTarget) return;
+    setReminderSaving(true);
+    try {
+      await scheduleService.removeReminder(reminderTarget.id);
+      applyReminder(reminderTarget.id, null);
+      setReminderTarget(null);
+      Alert.alert("Reminder removed");
+    } catch (e: any) {
+      Alert.alert("Could not remove reminder", e.message ?? "Please try again.");
+    } finally {
+      setReminderSaving(false);
     }
   };
 
@@ -265,25 +411,28 @@ export default function ScheduleScreen() {
           <Text style={styles.eyebrow}>YOUR ACADEMIC CALENDAR</Text>
           <Text style={styles.title}>Schedule</Text>
           <Text style={styles.subtitle}>
-            Plan your classes, events, and study time.
+            {isTeacher
+              ? "Schedule classes for the courses you teach."
+              : "View the classes scheduled for your courses."}
           </Text>
         </View>
-        <Pressable style={styles.addBtn} onPress={openModal} accessibilityLabel="Add event">
-          <Text style={styles.addBtnText}>+ Add event</Text>
-        </Pressable>
+        {isTeacher ? (
+          <Pressable style={styles.addBtn} onPress={openModal} accessibilityLabel="Add class session">
+            <Text style={styles.addBtnText}>+ Add class</Text>
+          </Pressable>
+        ) : null}
       </View>
 
       {isStudent ? (
         <Pressable
           style={styles.browseBtn}
           onPress={openBrowse}
-          accessibilityLabel="Browse courses to enroll in"
+          accessibilityLabel="Browse my course schedules"
         >
-          <Text style={styles.browseBtnText}>Browse courses · Enroll</Text>
+          <Text style={styles.browseBtnText}>Browse course schedules</Text>
         </Pressable>
       ) : null}
 
-      {/* Today date card */}
       <View style={styles.dateCard}>
         <Text style={styles.dateDay}>
           {new Date().getDate().toString().padStart(2, "0")}
@@ -335,7 +484,13 @@ export default function ScheduleScreen() {
         data={schedules}
         keyExtractor={(item) => String(item.id)}
         ListHeaderComponent={header}
-        renderItem={({ item }) => <ScheduleCard item={item} />}
+        renderItem={({ item }) => (
+          <ScheduleCard
+            item={item}
+            isStudent={isStudent}
+            onOpenReminder={openReminder}
+          />
+        )}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -349,16 +504,19 @@ export default function ScheduleScreen() {
             <Text style={styles.emptyIcon}>&#9633;</Text>
             <Text style={styles.emptyTitle}>Your day is clear</Text>
             <Text style={styles.emptyText}>
-              Add an event to start building your schedule.
+              {isTeacher
+                ? "Schedule a class to start building the course calendar."
+                : "No classes have been scheduled for your courses yet."}
             </Text>
-            <Pressable style={styles.emptyBtn} onPress={openModal}>
-              <Text style={styles.emptyBtnText}>Add an event</Text>
-            </Pressable>
+            {isTeacher ? (
+              <Pressable style={styles.emptyBtn} onPress={openModal}>
+                <Text style={styles.emptyBtnText}>Schedule a class</Text>
+              </Pressable>
+            ) : null}
           </View>
         }
       />
 
-      {/* Add-event modal */}
       <Modal
         visible={modalOpen}
         animationType="slide"
@@ -367,109 +525,108 @@ export default function ScheduleScreen() {
       >
         <View style={styles.modalOverlay}>
           <View style={styles.modalSheet}>
-            <Text style={styles.modalTitle}>Add Event</Text>
+            <ScrollView keyboardShouldPersistTaps="handled">
+              <Text style={styles.modalTitle}>Schedule a class</Text>
+              <Text style={styles.modalHint}>
+                Only approved courses are listed. Students enrolled in the
+                course are notified when you save.
+              </Text>
 
-            <Text style={styles.inputLabel}>Title</Text>
-            <TextInput
-              style={styles.input}
-              value={form.title}
-              onChangeText={(t) => setForm((f) => ({ ...f, title: t }))}
-              placeholder="e.g. Physics revision"
-              placeholderTextColor="#adb5bd"
-            />
+              <SelectField
+                label="Course"
+                value={form.courseId}
+                options={courseOptions}
+                onChange={(value) => setForm((f) => ({ ...f, courseId: value }))}
+                placeholder={
+                  courseOptions.length ? "Select a course" : "No approved courses"
+                }
+                help="Only courses you are approved to teach are listed."
+                disabled={coursesLoading}
+              />
 
-            <Text style={styles.inputLabel}>Course (optional)</Text>
-            <TextInput
-              style={styles.input}
-              value={form.course}
-              onChangeText={(t) => setForm((f) => ({ ...f, course: t }))}
-              placeholder="e.g. PHY101"
-              placeholderTextColor="#adb5bd"
-            />
+              <Text style={styles.inputLabel}>Title</Text>
+              <TextInput
+                style={styles.input}
+                value={form.title}
+                onChangeText={(t) => setForm((f) => ({ ...f, title: t }))}
+                placeholder="e.g. Week 1 Lecture"
+                placeholderTextColor="#adb5bd"
+              />
 
-            <Text style={styles.inputLabel}>Day</Text>
-            <View style={styles.dayRow}>
-              {DAYS.map((day) => {
-                const active = form.day === day;
-                return (
-                  <Pressable
-                    key={day}
-                    style={[styles.dayChip, active && styles.dayChipActive]}
-                    onPress={() => setForm((f) => ({ ...f, day }))}
-                  >
-                    <Text
-                      style={[styles.dayChipText, active && styles.dayChipTextActive]}
-                    >
-                      {dayShorthand[day]}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
+              <Text style={styles.inputLabel}>Class date (YYYY-MM-DD)</Text>
+              <TextInput
+                style={styles.input}
+                value={form.classDate}
+                onChangeText={(t) => setForm((f) => ({ ...f, classDate: t }))}
+                placeholder="2026-11-27"
+                placeholderTextColor="#adb5bd"
+                keyboardType="numbers-and-punctuation"
+                maxLength={10}
+              />
 
-            <View style={styles.timeRow}>
-              <View style={styles.timeField}>
-                <Text style={styles.inputLabel}>Start (24h)</Text>
-                <TextInput
-                  style={styles.input}
-                  value={form.start}
-                  onChangeText={(t) => setForm((f) => ({ ...f, start: t }))}
-                  placeholder="09:00"
-                  placeholderTextColor="#adb5bd"
-                  keyboardType="numbers-and-punctuation"
-                  maxLength={5}
-                />
+              <View style={styles.timeRow}>
+                <View style={styles.timeField}>
+                  <Text style={styles.inputLabel}>Start (24h)</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={form.start}
+                    onChangeText={(t) => setForm((f) => ({ ...f, start: t }))}
+                    placeholder="09:00"
+                    placeholderTextColor="#adb5bd"
+                    keyboardType="numbers-and-punctuation"
+                    maxLength={5}
+                  />
+                </View>
+                <View style={styles.timeField}>
+                  <Text style={styles.inputLabel}>End (24h)</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={form.end}
+                    onChangeText={(t) => setForm((f) => ({ ...f, end: t }))}
+                    placeholder="10:30"
+                    placeholderTextColor="#adb5bd"
+                    keyboardType="numbers-and-punctuation"
+                    maxLength={5}
+                  />
+                </View>
               </View>
-              <View style={styles.timeField}>
-                <Text style={styles.inputLabel}>End (24h)</Text>
-                <TextInput
-                  style={styles.input}
-                  value={form.end}
-                  onChangeText={(t) => setForm((f) => ({ ...f, end: t }))}
-                  placeholder="10:00"
-                  placeholderTextColor="#adb5bd"
-                  keyboardType="numbers-and-punctuation"
-                  maxLength={5}
-                />
+
+              <Text style={styles.inputLabel}>Room / place</Text>
+              <TextInput
+                style={styles.input}
+                value={form.room}
+                onChangeText={(t) => setForm((f) => ({ ...f, room: t }))}
+                placeholder="e.g. Room A101"
+                placeholderTextColor="#adb5bd"
+              />
+
+              {formError ? (
+                <View style={styles.formErrorWrap}>
+                  <Text style={styles.formError}>{formError}</Text>
+                </View>
+              ) : null}
+
+              <View style={styles.modalActions}>
+                <Pressable style={styles.modalCancel} onPress={() => setModalOpen(false)}>
+                  <Text style={styles.modalCancelText}>Cancel</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.modalSave, saving && styles.modalDisabled]}
+                  onPress={handleSave}
+                  disabled={saving}
+                >
+                  {saving ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <Text style={styles.modalSaveText}>Save class</Text>
+                  )}
+                </Pressable>
               </View>
-            </View>
-
-            <Text style={styles.inputLabel}>Room / Location (optional)</Text>
-            <TextInput
-              style={styles.input}
-              value={form.room}
-              onChangeText={(t) => setForm((f) => ({ ...f, room: t }))}
-              placeholder="e.g. Library, Room B12"
-              placeholderTextColor="#adb5bd"
-            />
-
-            {formError ? (
-              <View style={styles.formErrorWrap}>
-                <Text style={styles.formError}>{formError}</Text>
-              </View>
-            ) : null}
-
-            <View style={styles.modalActions}>
-              <Pressable style={styles.modalCancel} onPress={() => setModalOpen(false)}>
-                <Text style={styles.modalCancelText}>Cancel</Text>
-              </Pressable>
-              <Pressable
-                style={[styles.modalSave, saving && styles.modalDisabled]}
-                onPress={handleSave}
-                disabled={saving}
-              >
-                {saving ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <Text style={styles.modalSaveText}>Save Event</Text>
-                )}
-              </Pressable>
-            </View>
+            </ScrollView>
           </View>
         </View>
       </Modal>
 
-      {/* Browse courses modal (student only) */}
       {isStudent ? (
         <Modal
           visible={browseOpen}
@@ -480,15 +637,16 @@ export default function ScheduleScreen() {
           <View style={styles.modalOverlay}>
             <View style={styles.modalSheet}>
               <View style={styles.browseHead}>
-                <Text style={styles.modalTitle}>Browse courses</Text>
+                <Text style={styles.modalTitle}>Course schedules</Text>
                 <Pressable
                   style={styles.browseClose}
                   onPress={() => setBrowseOpen(false)}
-                  accessibilityLabel="Close browse courses"
+                  accessibilityLabel="Close course schedules"
                 >
                   <Text style={styles.browseCloseText}>Close</Text>
                 </Pressable>
               </View>
+              <Text style={styles.readonlyNote}>Schedules are read-only for students.</Text>
 
               {browseLoading ? (
                 <View style={styles.browseLoader}>
@@ -496,9 +654,9 @@ export default function ScheduleScreen() {
                 </View>
               ) : browseList.length === 0 ? (
                 <View style={styles.browseEmpty}>
-                  <Text style={styles.browseEmptyTitle}>No courses available</Text>
+                  <Text style={styles.browseEmptyTitle}>No classes scheduled</Text>
                   <Text style={styles.browseEmptyText}>
-                    There are no other courses to enroll in right now.
+                    Your courses do not have any class sessions yet.
                   </Text>
                 </View>
               ) : (
@@ -509,12 +667,74 @@ export default function ScheduleScreen() {
                   renderItem={({ item }) => (
                     <BrowseCard
                       item={item}
-                      busy={enrollingId === item.id}
-                      onEnroll={() => handleEnroll(item.id)}
+                      isStudent={isStudent}
+                      onOpenReminder={openReminder}
                     />
                   )}
                 />
               )}
+            </View>
+          </View>
+        </Modal>
+      ) : null}
+
+      {isStudent && reminderTarget ? (
+        <Modal
+          visible
+          animationType="slide"
+          transparent
+          onRequestClose={() => setReminderTarget(null)}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalSheet}>
+              <View style={styles.browseHead}>
+                <Text style={styles.modalTitle}>Class reminder</Text>
+                <Pressable
+                  style={styles.browseClose}
+                  onPress={() => setReminderTarget(null)}
+                  accessibilityLabel="Close reminder settings"
+                >
+                  <Text style={styles.browseCloseText}>Close</Text>
+                </Pressable>
+              </View>
+              <Text style={styles.modalHint}>
+                {reminderTarget.title} · {reminderLabel(reminderTarget.reminder?.minutes_before)}
+              </Text>
+              <SelectField
+                label="Remind me"
+                value={reminderMinutes}
+                options={reminderOptions}
+                onChange={setReminderMinutes}
+                help="Reminders arrive in the app and by email."
+              />
+              <View style={styles.modalActions}>
+                <Pressable
+                  style={styles.modalCancel}
+                  onPress={() => setReminderTarget(null)}
+                >
+                  <Text style={styles.modalCancelText}>Cancel</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.modalSave, reminderSaving && styles.modalDisabled]}
+                  onPress={saveReminder}
+                  disabled={reminderSaving}
+                >
+                  {reminderSaving ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <Text style={styles.modalSaveText}>Save reminder</Text>
+                  )}
+                </Pressable>
+              </View>
+              {reminderTarget.reminder ? (
+                <Pressable
+                  style={styles.removeReminderBtn}
+                  onPress={removeReminder}
+                  disabled={reminderSaving}
+                >
+                  <Text style={styles.removeReminderText}>Remove reminder</Text>
+                </Pressable>
+              ) : null}
             </View>
           </View>
         </Modal>
@@ -619,6 +839,21 @@ const styles = StyleSheet.create({
   cardMeta: { flexDirection: "row", alignItems: "center", marginTop: 6 },
   metaText: { fontSize: 12, color: "#495057", fontWeight: "600" },
   metaSep: { color: palette.muted, fontSize: 12, marginHorizontal: 5 },
+  reminderBtn: {
+    alignSelf: "flex-start",
+    backgroundColor: "#f1f3f5",
+    borderRadius: 8,
+    marginTop: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  reminderBtnActive: { backgroundColor: palette.lavender },
+  reminderBtnDisabled: { opacity: 0.55 },
+  reminderBtnText: { color: "#495057", fontSize: 11, fontWeight: "700" },
+  reminderBtnTextActive: { color: palette.primary },
+  reminderBtnTextDisabled: { color: palette.muted },
+  removeReminderBtn: { alignItems: "center", marginTop: 14, paddingVertical: 10 },
+  removeReminderText: { color: palette.accent, fontSize: 13, fontWeight: "700" },
   emptyCard: {
     alignItems: "center",
     backgroundColor: palette.surface,
@@ -651,12 +886,12 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   retryBtnText: { color: "#fff", fontWeight: "700" },
-  // Modal
   modalOverlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.4)", justifyContent: "flex-end" },
   modalSheet: {
     backgroundColor: palette.surface,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
+    maxHeight: "90%",
     padding: 24,
     paddingBottom: 40,
   },
@@ -672,18 +907,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: palette.ink,
   },
-  dayRow: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginTop: 4 },
-  dayChip: {
-    backgroundColor: "#f5f7fb",
-    borderColor: palette.border,
-    borderWidth: 1,
-    borderRadius: 16,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-  },
-  dayChipActive: { backgroundColor: palette.primary, borderColor: palette.primary },
-  dayChipText: { color: palette.muted, fontSize: 12, fontWeight: "700" },
-  dayChipTextActive: { color: "#fff" },
   timeRow: { flexDirection: "row", gap: 12 },
   timeField: { flex: 1 },
   formErrorWrap: {
@@ -711,12 +934,11 @@ const styles = StyleSheet.create({
   },
   modalDisabled: { opacity: 0.6 },
   modalSaveText: { color: "#fff", fontWeight: "700" },
-  // Browse modal styles
   browseHead: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    marginBottom: 18,
+    marginBottom: 12,
   },
   browseClose: {
     backgroundColor: "#f1f3f5",
@@ -725,6 +947,7 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   browseCloseText: { color: "#495057", fontSize: 13, fontWeight: "700" },
+  readonlyNote: { color: palette.muted, fontSize: 12, marginBottom: 14 },
   browseLoader: {
     alignItems: "center",
     justifyContent: "center",
@@ -749,9 +972,6 @@ const styles = StyleSheet.create({
   },
   browseList: { paddingBottom: 12 },
   browseCard: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    justifyContent: "space-between",
     backgroundColor: "#f8f9ff",
     borderColor: palette.border,
     borderRadius: 12,
@@ -759,15 +979,8 @@ const styles = StyleSheet.create({
     marginBottom: 10,
     padding: 14,
   },
-  browseCardBody: { flex: 1, paddingRight: 12 },
+  browseCardBody: { flex: 1 },
   browseCardTitle: { color: palette.ink, fontSize: 15, fontWeight: "700" },
   browseCardSub: { color: palette.muted, fontSize: 12, marginTop: 3 },
   browseCardMeta: { color: "#6c757d", fontSize: 11, marginTop: 6, lineHeight: 16 },
-  enrollBtn: {
-    backgroundColor: palette.primary,
-    borderRadius: 9,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-  },
-  enrollBtnText: { color: "#fff", fontSize: 12, fontWeight: "800" },
 });
